@@ -1,0 +1,57 @@
+{
+  "mode": "paper",
+  "starting_bankroll": 500,
+  "stake_pct": 1.0,
+  "fixed_stake": 0,
+  "strategies": [
+    {
+      "name": "70c",
+      "trigger_price": 0.7,
+      "max_buy_price": 0.72,
+      "max_start_price": 0.65,
+      "live_alerts": false
+    },
+    {
+      "name": "65c",
+      "trigger_price": 0.65,
+      "max_buy_price": 0.67,
+      "max_start_price": 0.6,
+      "live_alerts": false
+    }
+  ],
+  "max_market_volume": 200000,
+  "exclude_keywords": [
+    "Roland Garros",
+    "French Open",
+    "Wimbledon",
+    "US Open",
+    "Australian Open",
+    "ATP Finals",
+    "WTA Finals",
+    "World Tour Finals",
+    "Next Gen",
+    "United Cup",
+    "Davis Cup",
+    "Billie Jean King",
+    "Laver Cup",
+    "Olympic"
+  ],
+  "not_in_backtest_prefixes": [
+    "UTR"
+  ],
+  "require_traded_start_price": true,
+  "fee_pct": 1.0,
+  "daily_loss_stop": 5,
+  "monthly_loss_stop_pct": 10,
+  "max_open_bets": 10,
+  "price_poll_seconds": 3,
+  "market_refresh_seconds": 30,
+  "settle_check_seconds": 120,
+  "max_match_hours": 6,
+  "dashboard_port": 8765,
+  "alert_sound": false,
+  "alert_windows_notification": false,
+  "alert_in_paper_mode": false,
+  "open_browser_on_start": false,
+  "backup_seconds": 600
+}

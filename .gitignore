@@ -1,0 +1,5 @@
+tennis_edge.db
+tennis_edge.db.snapshot
+tennis_edge.log
+__pycache__/
+.streamlit/secrets.toml
