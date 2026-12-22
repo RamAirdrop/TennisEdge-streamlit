@@ -45,8 +45,16 @@ DEFAULT_CONFIG = {
     "stake_pct": 1.0,
     "fixed_stake": 0,
     "strategies": [
-        {"name": "70c", "trigger_price": 0.70, "max_buy_price": 0.72, "max_start_price": 0.65, "live_alerts": True},
-        {"name": "65c", "trigger_price": 0.65, "max_buy_price": 0.67, "max_start_price": 0.60, "live_alerts": False}
+        {"name": "70c", "type": "rise", "markets": "small", "trigger_price": 0.70, "max_buy_price": 0.72,
+         "max_start_price": 0.65, "live_alerts": True},
+        {"name": "65c", "type": "rise", "markets": "small", "trigger_price": 0.65, "max_buy_price": 0.67,
+         "max_start_price": 0.60, "live_alerts": False},
+        {"name": "crashfav-big", "type": "crash", "markets": "big", "min_start_price": 0.60, "crash_to": 0.35,
+         "max_buy_price": 0.40, "live_alerts": False,
+         "about": "Big markets / Slams: a 60c+ pre-match favourite falls to 35c or less -> buy the favourite (max 40c)"},
+        {"name": "fav80-set1", "type": "lost_set1", "markets": "all", "min_start_price": 0.80,
+         "max_buy_price": 0.95, "live_alerts": False,
+         "about": "Any market (not UTR): an 80c+ pre-match favourite loses set 1 -> buy the favourite at that moment"}
     ],
     "max_market_volume": 200000,
     "exclude_keywords": [
@@ -54,6 +62,8 @@ DEFAULT_CONFIG = {
         "ATP Finals", "WTA Finals", "World Tour Finals", "Next Gen", "United Cup",
         "Davis Cup", "Billie Jean King", "Laver Cup", "Olympic"
     ],
+    "tracking_rules": [],
+    "tracking_stake": 10,
     "not_in_backtest_prefixes": ["UTR"],
     "require_traded_start_price": True,
     "fee_pct": 1.0,
@@ -79,6 +89,8 @@ EVENTS = []        # recent log lines for the dashboard
 STATUS = {"started": time.time(), "last_market_refresh": None, "last_price_poll": None,
           "last_settle": None, "markets_tracked": 0, "errors": 0, "last_error": ""}
 PRE_MID = {}       # cid -> (ts, mid of outcome 0) observed before scheduled start (fallback start price)
+BET_HOOKS = []     # functions called after every paper BET (used by the optional real-money trader)
+TRADER = None      # live_trader module when the real-money add-on is present
 
 
 # ----------------------------------------------------------------------------- basics
@@ -179,6 +191,7 @@ def db():
             status TEXT, pnl REAL, settled_ts REAL, volume_at_trigger REAL, final_volume REAL, note TEXT);
         CREATE TABLE IF NOT EXISTS done(cid TEXT, strategy TEXT, reason TEXT, ts REAL, PRIMARY KEY(cid, strategy));
         """)
+        CONN.execute("UPDATE signals SET kind='bet', mode='paper' WHERE kind='track'")
         cols = [r[1] for r in CONN.execute("PRAGMA table_info(signals)")]
         if "strategy" not in cols:
             # upgrade from the single-strategy version: everything so far was the 70c rule
@@ -221,6 +234,19 @@ def mark_done(cid, name, reason):
 
 
 # ----------------------------------------------------------------------------- markets
+def eligible_for(S, small, why):
+    """Is this market one the strategy trades? 'small' = small markets only (default), 'big' = big markets and big
+    events only, 'all' = any market. UTR is never eligible (not part of any backtest)."""
+    scope = S.get("markets", "small")
+    if (why or "").startswith("UTR"):
+        return False, why
+    if scope == "small":
+        return small, why
+    if scope == "big":
+        return (not small), ("small market (this rule is for big markets only)" if small else "")
+    return True, ""
+
+
 def is_small(title, volume):
     t = (title or "").lower()
     for pre in CFG.get("not_in_backtest_prefixes", []):
@@ -318,12 +344,21 @@ def mark_missed(m, p0, maxes):
     for S in strategies():
         if is_done(m["cid"], S["name"]):
             continue
-        for side in (0, 1):
-            sp = p0 if side == 0 else 1 - p0
-            if sp < S["max_start_price"] and maxes[side] >= S["trigger_price"]:
-                mark_done(m["cid"], S["name"], "missed")
-                log(f"[{S['name']}] Missed (trigger happened before the app was watching): {m['title']}", "skip")
-                break
+        typ = S.get("type", "rise")
+        missed = False
+        if typ == "rise":
+            for side in (0, 1):
+                sp = p0 if side == 0 else 1 - p0
+                if sp < S["max_start_price"] and maxes[side] >= S["trigger_price"]:
+                    missed = True
+        elif typ == "crash":
+            fav = 0 if p0 >= 0.5 else 1
+            fav_low = 1 - maxes[1 - fav] if maxes[1 - fav] else 1.0
+            if max(p0, 1 - p0) >= S["min_start_price"] and fav_low <= S["crash_to"]:
+                missed = True
+        if missed:
+            mark_done(m["cid"], S["name"], "missed")
+            log(f"[{S['name']}] Missed (trigger happened before the app was watching): {m['title']}", "skip")
 
 
 RECHECKED = set()
@@ -439,23 +474,133 @@ def poll_prices():
                      "ask": [v["ask"] if v else None for v in views], "updated": now}
         if now < m["start"] or m["p0"] is None:
             continue
+        try:
+            check_tracking(m, views, small, why)
+        except Exception as e:
+            log(f"tracking error: {e}", "warn")
+        if first_set_result(m["score"]) is None:
+            SET1_OPEN.add(cid)          # we saw set 1 still in progress, so a later "lost set 1" is a fresh event
         for S in strategies():
             if is_done(cid, S["name"]):
                 continue
-            for side in (0, 1):
-                v = views[side]
-                if not v or v["signal"] is None:
-                    continue
-                start_side = m["p0"] if side == 0 else 1 - m["p0"]
-                if start_side >= S["max_start_price"]:
-                    continue
-                if S["trigger_price"] <= v["signal"] < 0.995:
-                    handle_trigger(m, side, outs[side], v, S)
-                    break
+            hit = evaluate(S, m, views)
+            if hit:
+                side, why_note = hit
+                handle_trigger(m, side, outs[side], views[side], S, why_note)
     for cid in list(LIVE):
         if cid not in seen:
             LIVE.pop(cid, None)
     STATUS["last_price_poll"] = time.time()
+
+
+def first_set_result(score):
+    """From Polymarket's score text (first number = first-listed player), e.g. '4-6, 3-1' or '6-7(2-7), 5-5'.
+    Returns 0 if the first-listed player won set 1, 1 if the second did, None if set 1 isn't finished."""
+    if not score:
+        return None
+    sets = [x.strip() for x in str(score).split(",") if x.strip()]
+    first = sets[0].split("(")[0]
+    try:
+        a, b = (int(x) for x in first.split("-")[:2])
+    except ValueError:
+        return None
+    finished = len(sets) >= 2 or (max(a, b) >= 6 and abs(a - b) >= 2) or max(a, b) == 7
+    if not finished or a == b:
+        return None
+    return 0 if a > b else 1
+
+
+SET1_OPEN = set()
+
+
+def evaluate(S, m, views):
+    """Returns (side, note) when strategy S triggers on market m now, else None."""
+    typ = S.get("type", "rise")
+    p0 = m["p0"]
+    if typ == "rise":
+        for side in (0, 1):
+            v = views[side]
+            if not v or v["signal"] is None:
+                continue
+            if (p0 if side == 0 else 1 - p0) >= S["max_start_price"]:
+                continue
+            if S["trigger_price"] <= v["signal"] < 0.995:
+                return side, ""
+        return None
+    fav = 0 if p0 >= 0.5 else 1
+    fav_start = max(p0, 1 - p0)
+    if fav_start < S["min_start_price"]:
+        mark_done(m["cid"], S["name"], "favourite below start price")
+        return None
+    v = views[fav]
+    if typ == "crash":
+        if v and v["price"] is not None and v["price"] <= S["crash_to"]:
+            return fav, f"favourite fell from {fav_start*100:.0f}c to {v['price']*100:.0f}c"
+        return None
+    if typ == "lost_set1":
+        s1 = first_set_result(m["score"])
+        if s1 is None:
+            return None
+        if m["cid"] not in SET1_OPEN:          # set 1 was already over when we first saw this match
+            mark_done(m["cid"], S["name"], "missed")
+            return None
+        if s1 == fav:
+            mark_done(m["cid"], S["name"], "favourite won set 1")
+            return None
+        return fav, f"favourite ({fav_start*100:.0f}c before) lost set 1: {m['score']}"
+    return None
+
+
+def check_tracking(m, views, small, why):
+    """Tracking-only rules: record what they WOULD buy (no money, no bankroll), settled like paper bets."""
+    if m["p0"] is None or (m["p0_source"] or "") != "last trade before start" or (why or "").startswith("UTR"):
+        return
+    outs = json.loads(m["outcomes"])
+    fav = 0 if m["p0"] >= 0.5 else 1
+    fav_start = max(m["p0"], 1 - m["p0"])
+    v = views[fav]
+    for R in CFG.get("tracking_rules", []):
+        name = R["name"]
+        if is_done(m["cid"], name) or fav_start < R["min_start_price"]:
+            continue
+        if R.get("markets") == "big" and small:
+            continue
+        hit, note = False, ""
+        if R["type"] == "crash" and v and v["signal"] is not None and v["price"] is not None and v["price"] <= R["crash_to"]:
+            hit, note = True, f"favourite fell from {fav_start*100:.0f}c to {v['price']*100:.0f}c"
+        elif R["type"] == "lost_set1":
+            s1 = first_set_result(m["score"])
+            if s1 is not None:
+                if s1 == fav:                          # favourite won set 1: this match can never trigger
+                    mark_done(m["cid"], name, "fav won set 1")
+                    continue
+                hit, note = True, f"favourite ({fav_start*100:.0f}c before) lost set 1: {m['score']}"
+        if not hit:
+            continue
+        mark_done(m["cid"], name, "tracked")
+        ref = v["ask"] if v and v["ask"] is not None else (v["price"] if v else None)
+        if ref is None or ref <= 0 or ref >= 1:
+            continue
+        stake = float(CFG.get("tracking_stake", 10))
+        exec_("""INSERT INTO signals(cid,ts,mode,kind,side,player,title,slug,score,start_price,trigger_last,ask,
+                 stake,shares,fee,status,volume_at_trigger,note,strategy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (m["cid"], time.time(), "paper", "track", fav, outs[fav], m["title"], m["slug"], m["score"], fav_start,
+               v["price"] if v else None, ref, stake, stake / ref, round(stake * CFG["fee_pct"] / 100, 4), "open",
+               m["volume"], note, name))
+        log(f"[track {name}] would buy {outs[fav]} at {ref:.2f} | {m['title']} | {note}", "skip")
+
+
+def tracking_summary(name):
+    rows = q("SELECT * FROM signals WHERE kind='track' AND strategy=?", (name,))
+    settled = [r for r in rows if r["status"] in ("won", "lost", "void")]
+    won = sum(1 for r in settled if r["status"] == "won")
+    pnl = sum(r["pnl"] for r in settled)
+    staked = sum(r["stake"] for r in settled)
+    avg_price = sum(r["ask"] for r in settled) / len(settled) if settled else None
+    return {"signals": len(rows), "open": sum(1 for r in rows if r["status"] == "open"), "settled": len(settled),
+            "won": won, "win_pct": round(won / len(settled) * 100, 1) if settled else None,
+            "avg_price": round(avg_price, 3) if avg_price else None,
+            "pnl": round(pnl, 2), "roi_pct": round(pnl / staked * 100, 1) if staked else None}
 
 
 # ----------------------------------------------------------------------------- money + risk
@@ -522,7 +667,7 @@ def fill_from_asks(asks, stake, max_price):
     return cost, shares, (cost / shares if shares else None)
 
 
-def handle_trigger(m, side, player, v, S):
+def handle_trigger(m, side, player, v, S, trigger_note=""):
     cid, name = m["cid"], S["name"]
     mark_done(cid, name, "signalled")   # one signal per match per strategy
     base = dict(cid=cid, ts=time.time(), mode=CFG["mode"], side=side, player=player, title=m["title"],
@@ -533,8 +678,9 @@ def handle_trigger(m, side, player, v, S):
     stake = next_stake(name)
     max_buy = S["max_buy_price"]
     cost = shares = avg = None
-    if not small:
-        kind, note = "skip", f"not eligible: {why}"
+    ok, why_not = eligible_for(S, small, why)
+    if not ok:
+        kind, note = "skip", f"not eligible: {why_not}"
     elif CFG.get("require_traded_start_price", True) and (m["p0_source"] or "") != "last trade before start":
         kind, note = "skip", "no real pre-match trade, so the start price is uncertain (the backtest skipped these)"
     elif v["ask"] is None or v["ask"] > max_buy:
@@ -547,6 +693,8 @@ def handle_trigger(m, side, player, v, S):
             cost, shares, avg = fill_from_asks(v["asks"], stake, max_buy)
             if cost < stake * 0.5:
                 kind, note = "skip", f"not enough shares for sale at {max_buy:.2f} or less (only ${cost:,.2f})"
+    if kind == "bet" and trigger_note:
+        note = trigger_note
     if kind == "skip":
         # track what the bet WOULD have done, so the filters can be checked later
         ref = v["ask"] if v["ask"] is not None else v["price"]
@@ -560,6 +708,13 @@ def handle_trigger(m, side, player, v, S):
            base["start_price"], base["trigger_last"], avg, round(cost, 2), shares, fee, "open",
            base["volume_at_trigger"], note, name))
     if kind == "bet":
+        hook_info = {"strategy": name, "cid": cid, "side": side, "player": player, "title": m["title"],
+                     "token_id": json.loads(m["tokens"])[side], "ask": v["ask"], "paper_price": avg}
+        for hook in BET_HOOKS:
+            try:
+                hook(hook_info)
+            except Exception as e:
+                log(f"bet hook error: {e}", "warn")
         verb = "ALERT - consider buying" if live_alert else "PAPER BUY"
         msg = f"[{name}] {verb}: {player} at {avg:.2f} for ${cost:,.2f}  |  {m['title']}  |  score {m['score'] or '-'}"
         log(msg, "signal")
@@ -657,7 +812,9 @@ def summary(kind, name):
     pnl = sum(r["pnl"] for r in settled)
     staked = sum(r["stake"] for r in settled)
     d0, _ = day_bounds()
+    paid = [r["ask"] for r in rows if r["ask"]]
     return {"signals": len(rows), "open": sum(1 for r in rows if r["status"] == "open"), "settled": len(settled),
+            "avg_price": round(sum(paid) / len(paid), 3) if paid else None,
             "won": won, "lost": sum(1 for r in settled if r["status"] == "lost"),
             "win_pct": round(won / len(settled) * 100, 1) if settled else None,
             "pnl": round(pnl, 2), "staked": round(staked, 2),
@@ -674,7 +831,14 @@ def state():
         n = S["name"]
         strats.append({**S, "view_mode": mode_for(S), "bankroll": round(bankroll(n), 2), "next_stake": next_stake(n),
                        "bets": summary("bet", n), "skips": summary("skip", n), "risk": risk_state(n)})
-    return {"now": now, "mode": CFG["mode"], "config": CFG, "strategies": strats,
+    real = None
+    if TRADER is not None:
+        try:
+            real = TRADER.state()
+        except Exception as e:
+            real = {"setup": "error", "error": str(e)}
+    tracking = [{**R, **tracking_summary(R["name"])} for R in CFG.get("tracking_rules", [])]
+    return {"now": now, "mode": CFG["mode"], "config": CFG, "strategies": strats, "real": real, "tracking": tracking,
             "live": [x for x in live if x["start"] <= now], "upcoming": [x for x in live if x["start"] > now][:30],
             "signals": sigs, "events": EVENTS[-60:][::-1], "status": STATUS}
 
@@ -731,6 +895,11 @@ def main():
         "Note: 'requests' not found; using Python's built-in web tool (run: py -m pip install requests).")
     if CFG["mode"] == "live":
         log("LIVE mode = alerts only. The app never places real bets.")
+    global TRADER
+    if os.path.exists(os.path.join(HERE, "live_trader.py")):
+        import live_trader
+        TRADER = live_trader
+        live_trader.attach(sys.modules[__name__])
     for name, fn, key in (("markets", markets_job, "market_refresh_seconds"),
                           ("prices", poll_prices, "price_poll_seconds"),
                           ("settle", settle_open, "settle_check_seconds")):

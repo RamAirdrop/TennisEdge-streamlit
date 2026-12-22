@@ -6,6 +6,8 @@
   "strategies": [
     {
       "name": "70c",
+      "type": "rise",
+      "markets": "small",
       "trigger_price": 0.7,
       "max_buy_price": 0.72,
       "max_start_price": 0.65,
@@ -13,10 +15,31 @@
     },
     {
       "name": "65c",
+      "type": "rise",
+      "markets": "small",
       "trigger_price": 0.65,
       "max_buy_price": 0.67,
       "max_start_price": 0.6,
       "live_alerts": false
+    },
+    {
+      "name": "crashfav-big",
+      "type": "crash",
+      "markets": "big",
+      "min_start_price": 0.6,
+      "crash_to": 0.35,
+      "max_buy_price": 0.4,
+      "live_alerts": false,
+      "about": "Big markets / Slams: a 60c+ pre-match favourite falls to 35c or less -> buy the favourite (max 40c)"
+    },
+    {
+      "name": "fav80-set1",
+      "type": "lost_set1",
+      "markets": "all",
+      "min_start_price": 0.8,
+      "max_buy_price": 0.95,
+      "live_alerts": false,
+      "about": "Any market (not UTR): an 80c+ pre-match favourite loses set 1 -> buy the favourite at that moment"
     }
   ],
   "max_market_volume": 200000,
@@ -53,5 +76,6 @@
   "alert_windows_notification": false,
   "alert_in_paper_mode": false,
   "open_browser_on_start": false,
-  "backup_seconds": 600
+  "backup_seconds": 600,
+  "tracking_rules": []
 }

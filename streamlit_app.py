@@ -107,10 +107,13 @@ def live_view():
         b, r = S["bets"], S["risk"]
         rows.append({
             "Rule": S["name"],
-            "Trigger / buy limit": f"{round(S['trigger_price'] * 100)}¢ / ≤{round(S['max_buy_price'] * 100)}¢",
+            "Trigger / buy limit": (f"fav ≥{round(S['min_start_price'] * 100)}¢ falls to {round(S['crash_to'] * 100)}¢ (big markets)" if S.get("type") == "crash"
+                                    else f"fav ≥{round(S['min_start_price'] * 100)}¢ loses set 1" if S.get("type") == "lost_set1"
+                                    else f"{round(S['trigger_price'] * 100)}¢ / ≤{round(S['max_buy_price'] * 100)}¢"),
             "Bankroll": money(S["bankroll"]), "P&L": money(b["pnl"]), "Return": pct(b["roi_pct"]),
             "Win rate": pct(b["win_pct"]),
-            "Break-even": f"~{round(((S['max_buy_price'] + S['trigger_price']) / 2 + 0.01) * 100)}%",
+            "Break-even": (f"~{round((b['avg_price'] + 0.01) * 100)}%" if b.get("avg_price")
+                           else f"~{round(((S['max_buy_price'] + S['trigger_price']) / 2 + 0.01) * 100)}%" if S.get("trigger_price") else "–"),
             "Settled / open": f"{b['settled']} / {b['open']}", "Today": money(b["today_pnl"]),
             "Next stake": money(S["next_stake"]),
             "Risk limits": ("PAUSED: " + "; ".join(r["reasons"])) if r["blocked"]
@@ -148,6 +151,22 @@ def live_view():
     else:
         st.caption("No tennis matches live right now.")
 
+    if s.get("tracking"):
+        st.subheader("Tracking-only rules (no money, not in any bankroll)")
+        st.dataframe(pd.DataFrame([{
+            "Rule": T["name"], "What it records": T.get("about", ""), "Signals": T["signals"],
+            "Settled / open": f"{T['settled']} / {T['open']}", "Fav won": pct(T["win_pct"]),
+            "Avg price": cents(T["avg_price"]), "Would-have P&L ($10 each)": money(T["pnl"]), "Return": pct(T["roi_pct"]),
+        } for T in s["tracking"]]), hide_index=True, use_container_width=True)
+        tr = [x for x in s["signals"] if x["kind"] == "track"][:20]
+        if tr:
+            st.dataframe(pd.DataFrame([{"Time": t(x["ts"]), "Rule": x["strategy"], "Match": x["title"], "Favourite": x["player"],
+                                        "Before match": cents(x["start_price"]), "Price": cents(x["ask"]),
+                                        "Result": {"open": "in play"}.get(x["status"], x["status"]), "Note": x["note"]}
+                                       for x in tr]), hide_index=True, use_container_width=True)
+        else:
+            st.caption("Nothing tracked yet. Most signals will come from big tournaments (e.g. the Australian Open in January).")
+
     left, right = st.columns(2)
     with left:
         st.subheader("Skipped signals")
@@ -171,10 +190,11 @@ live_view()
 with st.expander("The rules"):
     c = te.CFG
     st.markdown(
-        f"- Small markets only: under ${c['max_market_volume']:,} traded; no Grand Slams, big events or UTR; "
-        f"a real trade before the start\n"
-        + "\n".join(f"- **{S['name']}**: player under {round(S['max_start_price'] * 100)}¢ at the start rises to "
-                    f"{round(S['trigger_price'] * 100)}¢ during the match → buy at {round(S['max_buy_price'] * 100)}¢ or less"
+        f"- 70c / 65c: small markets only (under ${c['max_market_volume']:,} traded; no Grand Slams or big events). "
+        f"All rules: no UTR, a real trade before the start\n"
+        + "\n".join(f"- **{S['name']}**: " + (S["about"] if S.get("about") else
+                    f"player under {round(S['max_start_price'] * 100)}¢ at the start rises to "
+                    f"{round(S['trigger_price'] * 100)}¢ during the match → buy at {round(S['max_buy_price'] * 100)}¢ or less")
                     for S in c["strategies"])
         + f"\n- One bet per match per rule, hold to the end; stake {c['stake_pct']}% of that rule's bankroll "
           f"(started at ${c['starting_bankroll']:,}); pause after {c['daily_loss_stop']} losses in a day or a "
